@@ -1,27 +1,27 @@
 <?php
 
+declare(strict_types=1);
+
 namespace MageSuite\ProductBestsellersRanking\Model\ResourceModel;
 
 class MoveCalculationsToAttributes
 {
-    protected \Magento\Eav\Model\ResourceModel\Entity\Attribute $eavAttribute;
     protected ?\Magento\Framework\DB\Adapter\AdapterInterface $connection;
-    protected \Magento\Framework\EntityManager\MetadataPool $metadataPool;
 
     public function __construct(
-        \Magento\Framework\App\ResourceConnection $resourceConnection,
-        \Magento\Eav\Model\ResourceModel\Entity\Attribute $eavAttribute,
-        \Magento\Framework\EntityManager\MetadataPool $metadataPool
+        protected \Magento\Framework\App\ResourceConnection $resourceConnection,
+        protected \Magento\Eav\Model\ResourceModel\Entity\Attribute $eavAttribute,
+        protected \Magento\Framework\EntityManager\MetadataPool $metadataPool,
+        protected \Magento\Eav\Model\Config $eavConfig
     ) {
         $this->connection = $resourceConnection->getConnection();
-        $this->eavAttribute = $eavAttribute;
-        $this->metadataPool = $metadataPool;
     }
 
-    public function execute()
+    public function execute(): void
     {
-        $bestsellersCalculationTableName = $this->connection->getTableName('bestsellers_calculations');
-        $catalogProductEntityIntTableName = $this->connection->getTableName('catalog_product_entity_int');
+        $bestsellersCalculationTableName = $this->resourceConnection->getTableName('bestsellers_calculations');
+        $catalogProductEntityIntTableName = $this->resourceConnection->getTableName('catalog_product_entity_int');
+        $catalogProductEntityTableName = $this->resourceConnection->getTableName('catalog_product_entity');
         $linkField = $this->metadataPool->getMetadata(\Magento\Catalog\Api\Data\ProductInterface::class)->getLinkField();
 
         foreach (\MageSuite\ProductBestsellersRanking\Model\ScoreCalculation::ATTRIBUTES as $attributeCode) {
@@ -38,11 +38,35 @@ class MoveCalculationsToAttributes
                FROM
                     {$bestsellersCalculationTableName} bc
                LEFT JOIN
-                    catalog_product_entity cpe ON cpe.entity_id=bc.product_id
+                    {$catalogProductEntityTableName} cpe ON cpe.entity_id=bc.product_id
                ON DUPLICATE KEY
                UPDATE `value`=bc.$attributeCode
             ");
             // phpcs:enable
+        }
+
+        $this->resetScoresOfProductsWithoutCalculation($linkField);
+    }
+
+    protected function resetScoresOfProductsWithoutCalculation(string $linkField): void
+    {
+        $calculatedProducts = $this->connection->select()
+            ->from(['bc' => $this->resourceConnection->getTableName('bestsellers_calculations')], [])
+            ->join(['cpe' => $this->resourceConnection->getTableName('catalog_product_entity')], 'cpe.entity_id = bc.product_id', [$linkField]);
+
+        foreach (\MageSuite\ProductBestsellersRanking\Model\ScoreCalculation::ATTRIBUTES as $attributeCode) {
+            $attribute = $this->eavConfig->getAttribute(\Magento\Catalog\Model\Product::ENTITY, $attributeCode);
+
+            $this->connection->update(
+                $attribute->getBackendTable(),
+                ['value' => $attribute->getDefaultValue()],
+                [
+                    'store_id = ?' => \Magento\Store\Model\Store::DEFAULT_STORE_ID,
+                    'attribute_id = ?' => (int)$attribute->getId(),
+                    'value <> ?' => $attribute->getDefaultValue(),
+                    sprintf('%s NOT IN (?)', $linkField) => $calculatedProducts
+                ]
+            );
         }
     }
 }
